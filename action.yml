@@ -1,0 +1,37 @@
+name: Sync repo files
+description: Sync files or directories from one or more GitHub repositories into the current repository.
+
+inputs:
+  mappings:
+    description: One mapping per line, formatted as owner/repo[@ref]:source-path => target-path [clean|merge] [optional].
+    required: true
+  token:
+    description: Token used to read source repositories and push changes to the target repository.
+    required: false
+  commit-message:
+    description: Commit message used when synced files changed.
+    required: false
+    default: "chore: sync repo files"
+  git-user-name:
+    description: Git author name for sync commits.
+    required: false
+    default: github-actions[bot]
+  git-user-email:
+    description: Git author email for sync commits.
+    required: false
+    default: 41898282+github-actions[bot]@users.noreply.github.com
+  server-url:
+    description: GitHub server URL. Defaults to GITHUB_SERVER_URL or https://github.com.
+    required: false
+  dry-run:
+    description: Stage and report changes without committing or pushing.
+    required: false
+    default: "false"
+
+outputs:
+  changed:
+    description: "true when the action staged sync changes, otherwise false."
+
+runs:
+  using: node24
+  main: dist/index.js

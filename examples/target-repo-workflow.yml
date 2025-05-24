@@ -1,0 +1,32 @@
+# Copy this file to your TARGET repository as:
+#   .github/workflows/sync-repo-files.yml
+#
+# Replace mapping lines with your source repos and paths.
+
+name: Sync repo files
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "15 1 * * *"
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout target repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.SYNC_REPO_FILES_TOKEN || github.token }}
+          fetch-depth: 0
+
+      - name: Sync files from source repositories
+        uses: bndynet/github-action-sync-repo-files@v1
+        with:
+          token: ${{ secrets.SYNC_REPO_FILES_TOKEN || github.token }}
+          mappings: |
+            source-owner/source-repo-a@main:docs => docs/source-repo-a clean
+            source-owner/source-repo-b@main:docs/api => docs/shared-api merge
