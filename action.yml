@@ -3,7 +3,9 @@ description: Sync files or directories from one or more GitHub repositories into
 
 inputs:
   mappings:
-    description: One mapping per line, formatted as owner/repo[@ref]:source-path => target-path [clean|merge] [optional].
+    description: >-
+      One mapping per line, formatted as owner/repo[@ref]:source-path => target-path [clean|merge] [optional].
+      Append " :: pattern => replacement" (repeatable) to rewrite links in copied markdown files via regex.
     required: true
   token:
     description: Token used to read source repositories and push changes to the target repository.

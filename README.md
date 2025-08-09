@@ -57,7 +57,7 @@ Grant `contents: write` on the target repo. Use a token with read access to priv
 Provide one rule per line in the `mappings` input:
 
 ```text
-owner/repo[@ref]:source-path => target-path [clean|merge] [optional]
+owner/repo[@ref]:source-path => target-path [clean|merge] [optional] [ :: pattern => replacement ]...
 ```
 
 | Part | Description |
@@ -69,8 +69,33 @@ owner/repo[@ref]:source-path => target-path [clean|merge] [optional]
 | `clean` | Remove the target path before copying. **Default** when no mode flag is set. |
 | `merge` | Do not remove the target path first; overwrite matching files only. |
 | `optional` | Skip the rule if the source path is missing (workflow does not fail). |
+| ` :: pattern => replacement` | Optional link rewrite applied to copied markdown files (see [Rewriting links](#rewriting-links-in-markdown)). |
 
 Lines starting with `#` and blank lines are ignored.
+
+### Rewriting links in markdown
+
+When you move a file or directory to a different path, relative links inside it can break. Append one or more rewrite rules to a mapping using the ` :: ` separator (spaces around `::` are required). Each rule is `pattern => replacement`, where `pattern` is a JavaScript regular expression applied globally and `replacement` is the substitution string.
+
+Rewrites apply **only to markdown files** (`.md`, `.markdown`); all other files are copied byte-for-byte. The `clean`/`merge`/`optional` flags always come before the first ` :: `.
+
+```yaml
+mappings: |
+  # docs/ moves under docs/icharts/, so links written as docs/... become local
+  bndynet/icharts@main:README.md => docs/icharts/index.md clean :: docs/ => ./
+```
+
+Multiple rules chain with additional ` :: ` sections:
+
+```yaml
+mappings: |
+  bndynet/icharts@main:docs => docs/icharts clean :: \]\(docs/ => ](./ :: \]\(images/ => ](../assets/
+```
+
+Notes:
+
+- The pattern is a plain regular expression, so it matches anywhere in the file, including prose and code blocks. Use a more specific pattern such as `\]\(docs/` (matching the `](` of a markdown link) instead of `docs/` to avoid touching unrelated text.
+- `$` in the replacement follows `String.prototype.replace` semantics (`$1`, `$&`, etc.). Escape a literal dollar sign as `$$`.
 
 ### Examples
 

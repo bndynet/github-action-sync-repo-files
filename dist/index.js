@@ -38,6 +38,8 @@ const fs = __importStar(require("node:fs"));
 const os = __importStar(require("node:os"));
 const path = __importStar(require("node:path"));
 const DEFAULT_REF = "main";
+const RULE_SEPARATOR = " :: ";
+const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown"]);
 async function main() {
     const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
     const mappings = parseMappings(getRequiredInput("mappings"));
@@ -92,12 +94,15 @@ function parseMappings(input) {
         if (!line || line.startsWith("#")) {
             continue;
         }
-        const arrowIndex = line.indexOf("=>");
+        const [mappingPart, ...ruleParts] = line.split(RULE_SEPARATOR);
+        const rewrites = parseRewriteRules(ruleParts, lineNumber);
+        const mappingText = mappingPart.trim();
+        const arrowIndex = mappingText.indexOf("=>");
         if (arrowIndex === -1) {
             throw new Error(`Invalid mapping on line ${lineNumber}. Expected: owner/repo[@ref]:from => to [clean|merge] [optional].`);
         }
-        const left = line.slice(0, arrowIndex).trim();
-        const right = line.slice(arrowIndex + 2).trim();
+        const left = mappingText.slice(0, arrowIndex).trim();
+        const right = mappingText.slice(arrowIndex + 2).trim();
         const colonIndex = left.indexOf(":");
         if (colonIndex === -1) {
             throw new Error(`Invalid mapping on line ${lineNumber}. Missing ':' before source path.`);
@@ -120,6 +125,7 @@ function parseMappings(input) {
             to,
             clean: options.clean,
             optional: options.optional,
+            rewrites,
             lineNumber,
         });
     }
@@ -168,6 +174,33 @@ function parseFlags(flags, lineNumber) {
     }
     return { clean, optional };
 }
+function parseRewriteRules(parts, lineNumber) {
+    const rules = [];
+    for (const rawPart of parts) {
+        const part = rawPart.trim();
+        if (!part) {
+            continue;
+        }
+        const arrowIndex = part.indexOf("=>");
+        if (arrowIndex === -1) {
+            throw new Error(`Invalid rewrite rule on line ${lineNumber}. Expected: pattern => replacement.`);
+        }
+        const pattern = part.slice(0, arrowIndex).trim();
+        const replacement = part.slice(arrowIndex + 2).trim();
+        if (!pattern) {
+            throw new Error(`Invalid rewrite rule on line ${lineNumber}. Pattern cannot be empty.`);
+        }
+        let regex;
+        try {
+            regex = new RegExp(pattern, "g");
+        }
+        catch {
+            throw new Error(`Invalid rewrite pattern on line ${lineNumber}: ${pattern}`);
+        }
+        rules.push({ pattern: regex, replacement });
+    }
+    return rules;
+}
 function groupMappings(mappings) {
     const grouped = new Map();
     for (const mapping of mappings) {
@@ -205,36 +238,71 @@ function syncMapping(workspace, repoDir, mapping) {
     }
     const stat = fs.statSync(source);
     if (stat.isDirectory()) {
-        copyDirectoryContents(source, destination);
+        copyDirectoryContents(source, destination, mapping.rewrites);
     }
     else {
-        copyFileLike(source, destination, mapping.to);
+        copyFileLike(source, destination, mapping.to, mapping.rewrites);
     }
-    info(`Synced ${mapping.repo}@${mapping.ref}:${mapping.from} -> ${mapping.to}`);
+    const rewriteNote = mapping.rewrites.length
+        ? ` (applied ${mapping.rewrites.length} rewrite rule(s) to markdown)`
+        : "";
+    info(`Synced ${mapping.repo}@${mapping.ref}:${mapping.from} -> ${mapping.to}${rewriteNote}`);
 }
-function copyDirectoryContents(source, destination) {
+function copyDirectoryContents(source, destination, rewrites) {
     fs.mkdirSync(destination, { recursive: true });
     for (const entry of fs.readdirSync(source)) {
         if (entry === ".git") {
             continue;
         }
-        fs.cpSync(path.join(source, entry), path.join(destination, entry), {
-            recursive: true,
-            force: true,
-            dereference: false,
-            verbatimSymlinks: true,
-        });
+        copyPath(path.join(source, entry), path.join(destination, entry), rewrites);
     }
 }
-function copyFileLike(source, destination, targetPath) {
+function copyFileLike(source, destination, targetPath, rewrites) {
     const finalDestination = targetPath === "." || targetPath.endsWith("/") ? path.join(destination, path.basename(source)) : destination;
-    fs.mkdirSync(path.dirname(finalDestination), { recursive: true });
-    fs.cpSync(source, finalDestination, {
+    copyFile(source, finalDestination, rewrites);
+}
+function copyPath(source, destination, rewrites) {
+    const stat = fs.lstatSync(source);
+    if (stat.isSymbolicLink()) {
+        copyVerbatim(source, destination);
+        return;
+    }
+    if (stat.isDirectory()) {
+        fs.mkdirSync(destination, { recursive: true });
+        for (const entry of fs.readdirSync(source)) {
+            copyPath(path.join(source, entry), path.join(destination, entry), rewrites);
+        }
+        return;
+    }
+    copyFile(source, destination, rewrites);
+}
+function copyFile(source, destination, rewrites) {
+    if (rewrites.length === 0 || !isMarkdownFile(source)) {
+        copyVerbatim(source, destination);
+        return;
+    }
+    const original = fs.readFileSync(source, "utf8");
+    const transformed = applyRewrites(original, rewrites);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, transformed);
+}
+function copyVerbatim(source, destination) {
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.cpSync(source, destination, {
         recursive: true,
         force: true,
         dereference: false,
         verbatimSymlinks: true,
     });
+}
+function applyRewrites(content, rewrites) {
+    return rewrites.reduce((text, rule) => {
+        rule.pattern.lastIndex = 0;
+        return text.replace(rule.pattern, rule.replacement);
+    }, content);
+}
+function isMarkdownFile(filePath) {
+    return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 function validateRepo(repo, lineNumber) {
     if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repo)) {

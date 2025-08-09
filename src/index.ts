@@ -3,6 +3,11 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+type RewriteRule = {
+  pattern: RegExp;
+  replacement: string;
+};
+
 type Mapping = {
   repo: string;
   ref: string;
@@ -10,6 +15,7 @@ type Mapping = {
   to: string;
   clean: boolean;
   optional: boolean;
+  rewrites: RewriteRule[];
   lineNumber: number;
 };
 
@@ -19,6 +25,8 @@ type CommandOptions = {
 };
 
 const DEFAULT_REF = "main";
+const RULE_SEPARATOR = " :: ";
+const MARKDOWN_EXTENSIONS = new Set([".md", ".markdown"]);
 
 async function main(): Promise<void> {
   const workspace = process.env.GITHUB_WORKSPACE || process.cwd();
@@ -92,7 +100,11 @@ function parseMappings(input: string): Mapping[] {
       continue;
     }
 
-    const arrowIndex = line.indexOf("=>");
+    const [mappingPart, ...ruleParts] = line.split(RULE_SEPARATOR);
+    const rewrites = parseRewriteRules(ruleParts, lineNumber);
+    const mappingText = mappingPart.trim();
+
+    const arrowIndex = mappingText.indexOf("=>");
 
     if (arrowIndex === -1) {
       throw new Error(
@@ -100,8 +112,8 @@ function parseMappings(input: string): Mapping[] {
       );
     }
 
-    const left = line.slice(0, arrowIndex).trim();
-    const right = line.slice(arrowIndex + 2).trim();
+    const left = mappingText.slice(0, arrowIndex).trim();
+    const right = mappingText.slice(arrowIndex + 2).trim();
     const colonIndex = left.indexOf(":");
 
     if (colonIndex === -1) {
@@ -130,6 +142,7 @@ function parseMappings(input: string): Mapping[] {
       to,
       clean: options.clean,
       optional: options.optional,
+      rewrites,
       lineNumber,
     });
   }
@@ -194,6 +207,45 @@ function parseFlags(flags: string[], lineNumber: number): { clean: boolean; opti
   return { clean, optional };
 }
 
+function parseRewriteRules(parts: string[], lineNumber: number): RewriteRule[] {
+  const rules: RewriteRule[] = [];
+
+  for (const rawPart of parts) {
+    const part = rawPart.trim();
+
+    if (!part) {
+      continue;
+    }
+
+    const arrowIndex = part.indexOf("=>");
+
+    if (arrowIndex === -1) {
+      throw new Error(
+        `Invalid rewrite rule on line ${lineNumber}. Expected: pattern => replacement.`,
+      );
+    }
+
+    const pattern = part.slice(0, arrowIndex).trim();
+    const replacement = part.slice(arrowIndex + 2).trim();
+
+    if (!pattern) {
+      throw new Error(`Invalid rewrite rule on line ${lineNumber}. Pattern cannot be empty.`);
+    }
+
+    let regex: RegExp;
+
+    try {
+      regex = new RegExp(pattern, "g");
+    } catch {
+      throw new Error(`Invalid rewrite pattern on line ${lineNumber}: ${pattern}`);
+    }
+
+    rules.push({ pattern: regex, replacement });
+  }
+
+  return rules;
+}
+
 function groupMappings(mappings: Mapping[]): Map<string, Mapping[]> {
   const grouped = new Map<string, Mapping[]>();
 
@@ -242,15 +294,18 @@ function syncMapping(workspace: string, repoDir: string, mapping: Mapping): void
   const stat = fs.statSync(source);
 
   if (stat.isDirectory()) {
-    copyDirectoryContents(source, destination);
+    copyDirectoryContents(source, destination, mapping.rewrites);
   } else {
-    copyFileLike(source, destination, mapping.to);
+    copyFileLike(source, destination, mapping.to, mapping.rewrites);
   }
 
-  info(`Synced ${mapping.repo}@${mapping.ref}:${mapping.from} -> ${mapping.to}`);
+  const rewriteNote = mapping.rewrites.length
+    ? ` (applied ${mapping.rewrites.length} rewrite rule(s) to markdown)`
+    : "";
+  info(`Synced ${mapping.repo}@${mapping.ref}:${mapping.from} -> ${mapping.to}${rewriteNote}`);
 }
 
-function copyDirectoryContents(source: string, destination: string): void {
+function copyDirectoryContents(source: string, destination: string, rewrites: RewriteRule[]): void {
   fs.mkdirSync(destination, { recursive: true });
 
   for (const entry of fs.readdirSync(source)) {
@@ -258,26 +313,75 @@ function copyDirectoryContents(source: string, destination: string): void {
       continue;
     }
 
-    fs.cpSync(path.join(source, entry), path.join(destination, entry), {
-      recursive: true,
-      force: true,
-      dereference: false,
-      verbatimSymlinks: true,
-    });
+    copyPath(path.join(source, entry), path.join(destination, entry), rewrites);
   }
 }
 
-function copyFileLike(source: string, destination: string, targetPath: string): void {
+function copyFileLike(
+  source: string,
+  destination: string,
+  targetPath: string,
+  rewrites: RewriteRule[],
+): void {
   const finalDestination =
     targetPath === "." || targetPath.endsWith("/") ? path.join(destination, path.basename(source)) : destination;
 
-  fs.mkdirSync(path.dirname(finalDestination), { recursive: true });
-  fs.cpSync(source, finalDestination, {
+  copyFile(source, finalDestination, rewrites);
+}
+
+function copyPath(source: string, destination: string, rewrites: RewriteRule[]): void {
+  const stat = fs.lstatSync(source);
+
+  if (stat.isSymbolicLink()) {
+    copyVerbatim(source, destination);
+    return;
+  }
+
+  if (stat.isDirectory()) {
+    fs.mkdirSync(destination, { recursive: true });
+
+    for (const entry of fs.readdirSync(source)) {
+      copyPath(path.join(source, entry), path.join(destination, entry), rewrites);
+    }
+
+    return;
+  }
+
+  copyFile(source, destination, rewrites);
+}
+
+function copyFile(source: string, destination: string, rewrites: RewriteRule[]): void {
+  if (rewrites.length === 0 || !isMarkdownFile(source)) {
+    copyVerbatim(source, destination);
+    return;
+  }
+
+  const original = fs.readFileSync(source, "utf8");
+  const transformed = applyRewrites(original, rewrites);
+
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.writeFileSync(destination, transformed);
+}
+
+function copyVerbatim(source: string, destination: string): void {
+  fs.mkdirSync(path.dirname(destination), { recursive: true });
+  fs.cpSync(source, destination, {
     recursive: true,
     force: true,
     dereference: false,
     verbatimSymlinks: true,
   });
+}
+
+function applyRewrites(content: string, rewrites: RewriteRule[]): string {
+  return rewrites.reduce((text, rule) => {
+    rule.pattern.lastIndex = 0;
+    return text.replace(rule.pattern, rule.replacement);
+  }, content);
+}
+
+function isMarkdownFile(filePath: string): boolean {
+  return MARKDOWN_EXTENSIONS.has(path.extname(filePath).toLowerCase());
 }
 
 function validateRepo(repo: string, lineNumber: number): void {
